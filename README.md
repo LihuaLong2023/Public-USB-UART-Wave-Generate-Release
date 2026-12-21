@@ -1,3 +1,3 @@
 # my-project-andy
 
-stock-recap-studio
+stock-china-recap-studio
