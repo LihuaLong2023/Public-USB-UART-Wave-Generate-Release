@@ -945,7 +945,7 @@ def render_png(
     color_labels=("悲观（绿色）", "乐观（红色）"),
     bilingual=False,
 ):
-    """按情绪看板样式渲染 PNG。"""
+    """按情绪看板样式渲染 PNG（2x 超采样输出，保证文字与图形清晰）。"""
     s = snapshot
     model = s.get("模型") or build_model(s)
     score = model["情绪得分"]
@@ -956,7 +956,6 @@ def render_png(
     if bilingual:
         L = {
             "date": "数据日期 / Date",
-            "gen": "生成时间 / Generated",
             "strategy": "策略 / Strategy",
             "sentiment": "情绪 / Sentiment",
             "market_sentiment": "市场情绪 / Market Sentiment",
@@ -974,7 +973,6 @@ def render_png(
     else:
         L = {
             "date": "数据日期",
-            "gen": "生成时间",
             "strategy": "策略",
             "sentiment": "情绪",
             "market_sentiment": "市场情绪",
@@ -993,48 +991,111 @@ def render_png(
     main_color = sc(score)
     focus = s.get("板块焦点") or {}
 
-    W, M = 1280, 36
+    W, M = 1280, 40
     CW = W - 2 * M
-    img = Image.new("RGB", (W, 1700), BG)
-    draw = ImageDraw.Draw(img)
+    S = 2
+    img = Image.new("RGB", (W * S, 1900 * S), BG)
+    raw = ImageDraw.Draw(img)
+
+    def F(size, bold=False):
+        return _font(int(round(size * S)), bold)
+
+    class _Pen:
+        def rr(self, box, radius=0, **kw):
+            if "width" in kw:
+                kw["width"] = max(1, int(round(kw["width"] * S)))
+            raw.rounded_rectangle([v * S for v in box], radius=radius * S, **kw)
+
+        def rect(self, box, **kw):
+            raw.rectangle([v * S for v in box], **kw)
+
+        def ellipse(self, box, **kw):
+            raw.ellipse([v * S for v in box], **kw)
+
+        def arc(self, box, start, end, **kw):
+            if "width" in kw:
+                kw["width"] = max(1, int(round(kw["width"] * S)))
+            raw.arc([v * S for v in box], start, end, **kw)
+
+        def pieslice(self, box, start, end, **kw):
+            raw.pieslice([v * S for v in box], start, end, **kw)
+
+        def line(self, xy, fill=None, width=1, **kw):
+            pts = xy
+            if pts and not isinstance(pts[0], (tuple, list)):
+                pts = [(pts[i], pts[i + 1]) for i in range(0, len(pts), 2)]
+            raw.line([(x * S, y * S) for x, y in pts], fill=fill, width=max(1, int(round(width * S))), **kw)
+
+        def text(self, xy, text, font=None, **kw):
+            raw.text((xy[0] * S, xy[1] * S), text, font=font, **kw)
+
+        def textlength(self, text, font=None):
+            return raw.textlength(text, font=font) / S
+
+    d = _Pen()
+
+    def card(box, radius=20, fill=CARD, outline="#e6ecf5", shadow=True):
+        x0, y0, x1, y1 = box
+        if shadow:
+            d.rr([x0, y0 + 6, x1, y1 + 6], radius=radius, fill="#e2e8f2")
+        d.rr(box, radius=radius, fill=fill, outline=outline, width=1)
+
     y = M
 
-    # ---------- 顶部标题栏 ----------
-    draw.rounded_rectangle([M, y, M + CW, y + 104], radius=16, fill=HEADER_BG)
-    draw.text((M + 28, y + 38), title, font=_font(32, True), fill="#ffffff", anchor="lm")
-    draw.text(
-        (M + 28, y + 76),
-        f"{L['date']} {s['数据日期']}",
-        font=_font(15),
-        fill="#b9c6da",
+    # ---------- 顶部标题栏（深蓝渐变） ----------
+    hdr_h = 112
+    hdr_w = CW * S
+    grad = Image.new("RGB", (hdr_w, hdr_h * S))
+    gd = ImageDraw.Draw(grad)
+    c_top, c_bot = (11, 30, 58), (30, 64, 116)
+    for i in range(hdr_h * S):
+        t = i / max(1, hdr_h * S - 1)
+        gd.line(
+            [(0, i), (hdr_w, i)],
+            fill=tuple(int(round(a + (b - a) * t)) for a, b in zip(c_top, c_bot)),
+        )
+    hmask = Image.new("L", (hdr_w, hdr_h * S), 0)
+    ImageDraw.Draw(hmask).rounded_rectangle([0, 0, hdr_w - 1, hdr_h * S - 1], radius=22 * S, fill=255)
+    img.paste(grad, (M * S, y * S), hmask)
+    # 底部细强调线
+    d.line([M + 24, y + hdr_h - 1, M + CW - 24, y + hdr_h - 1], fill="#2f5b9e", width=2)
+    d.text((M + 34, y + 42), title, font=F(33, True), fill="#ffffff", anchor="lm")
+    d.text(
+        (M + 34, y + 82),
+        f"{L['date']}  {s['数据日期']}",
+        font=F(15),
+        fill="#c7d6ee",
         anchor="lm",
     )
     chip_text = f"{L['sentiment']} {score:.0f} · {model['情绪观点']}"
-    chip_font = _font(16, True)
-    chip_w = draw.textlength(chip_text, font=chip_font) + 40
-    chip_x1 = M + CW - 28
+    chip_font = F(17, True)
+    chip_w = d.textlength(chip_text, font=chip_font) + 44
+    chip_x1 = M + CW - 30
     chip_x0 = chip_x1 - chip_w
-    draw.rounded_rectangle([chip_x0, y + 30, chip_x1, y + 74], radius=22, fill=main_color)
-    draw.text(((chip_x0 + chip_x1) / 2, y + 52), chip_text, font=chip_font, fill="#ffffff", anchor="mm")
-    y += 104 + 18
+    d.rr([chip_x0 - 2, y + 29, chip_x1 + 2, y + 75], radius=25, fill="#ffffff")
+    d.rr([chip_x0, y + 31, chip_x1, y + 73], radius=23, fill=main_color)
+    d.text(((chip_x0 + chip_x1) / 2, y + 52), chip_text, font=chip_font, fill="#ffffff", anchor="mm")
+    y += hdr_h + 22
 
     # ---------- 上半圆情绪仪表 ----------
-    R_out, ring_w = 280, 26
-    inner_r = R_out - ring_w - 16
+    R_out, ring_w = 280, 28
+    inner_r = R_out - ring_w - 14
     card_top = y
-    card_h = R_out + 46 + 70
-    draw.rounded_rectangle([M, card_top, M + CW, card_top + card_h], radius=16, fill=CARD)
+    card_h = 432
+    card([M, card_top, M + CW, card_top + card_h], radius=22)
     cx = W / 2
-    cy = card_top + 46 + R_out
+    cy = card_top + 50 + R_out
 
-    # 外圈：整体市场情绪颜色
+    # 外圈底轨
     bbox = [cx - R_out, cy - R_out, cx + R_out, cy + R_out]
-    draw.arc(bbox, 180, 360, fill=main_color, width=ring_w)
+    d.arc(bbox, 180, 360, fill="#e7edf6", width=ring_w + 8)
+    # 外圈：整体市场情绪颜色
+    d.arc(bbox, 180, 360, fill=main_color, width=ring_w)
     cap = ring_w / 2
     for ang in (180, 360):
         px = cx + (R_out - cap) * math.cos(math.radians(ang))
         py = cy + (R_out - cap) * math.sin(math.radians(ang))
-        draw.ellipse([px - cap, py - cap, px + cap, py + cap], fill=main_color)
+        d.ellipse([px - cap, py - cap, px + cap, py + cap], fill=main_color)
 
     # 内圈：三个扇形
     if zones is None:
@@ -1048,76 +1109,99 @@ def render_png(
         end = start + 60
         pct = zone.get("涨跌幅") or 0.0
         zcolor = sc(_score_from_pct(pct, 3.0))
-        draw.pieslice([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], start + 1.2, end - 1.2, fill=zcolor)
+        # 白色描边让扇形分界更清晰
+        d.pieslice([cx - inner_r - 3, cy - inner_r - 3, cx + inner_r + 3, cy + inner_r + 3], start + 0.6, end - 0.6, fill="#ffffff")
+        d.pieslice([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], start + 1.4, end - 1.4, fill=zcolor)
         mid = math.radians((start + end) / 2)
         lr = inner_r * 0.60
         tx = cx + lr * math.cos(mid)
         ty = cy + lr * math.sin(mid)
         amount_text = zone.get("成交额文本") or _amount_text(zone.get("成交额(亿)"))
         if bilingual:
-            draw.text((tx, ty - 30), zone.get("名称", "-"), font=_font(13, True), fill="#ffffff", anchor="mm")
-            draw.text((tx, ty - 6), pct_str(pct), font=_font(23, True), fill="#ffffff", anchor="mm")
-            draw.text((tx, ty + 24), L["amount"], font=_font(10), fill="#f1f5f9", anchor="mm")
-            draw.text((tx, ty + 40), amount_text, font=_font(13, True), fill="#ffffff", anchor="mm")
+            d.text((tx, ty - 34), zone.get("名称", "-"), font=F(13, True), fill="#ffffff", anchor="mm")
+            d.text((tx, ty - 8), pct_str(pct), font=F(24, True), fill="#ffffff", anchor="mm")
+            d.text((tx, ty + 22), L["amount"], font=F(10), fill="#eaf1fb", anchor="mm")
+            d.text((tx, ty + 40), amount_text, font=F(13, True), fill="#ffffff", anchor="mm")
         else:
-            draw.text((tx, ty - 22), zone.get("名称", "-"), font=_font(17, True), fill="#ffffff", anchor="mm")
-            draw.text((tx, ty + 6), pct_str(pct), font=_font(25, True), fill="#ffffff", anchor="mm")
-            draw.text((tx, ty + 34), f"{L['amount']} {amount_text}", font=_font(13), fill="#f1f5f9", anchor="mm")
+            d.text((tx, ty - 26), zone.get("名称", "-"), font=F(18, True), fill="#ffffff", anchor="mm")
+            d.text((tx, ty + 6), pct_str(pct), font=F(27, True), fill="#ffffff", anchor="mm")
+            d.text((tx, ty + 38), f"{L['amount']} {amount_text}", font=F(13), fill="#eaf1fb", anchor="mm")
 
-    draw.text(
-        (cx, cy + 28),
-        f"{L['market_sentiment']} {score:.0f} / 100 · {model['情绪观点']}",
-        font=_font(18 if bilingual else 20, True),
-        fill=main_color,
-        anchor="mm",
-    )
-    y = card_top + card_h + 16
+    # 中心情绪胶囊
+    sent_text = f"{L['market_sentiment']} {score:.0f} / 100 · {model['情绪观点']}"
+    sent_font = F(18 if bilingual else 20, True)
+    sent_w = d.textlength(sent_text, font=sent_font) + 40
+    sy = cy + 44
+    d.rr([cx - sent_w / 2, sy - 22, cx + sent_w / 2, sy + 22], radius=22, fill="#f2f6fc")
+    d.text((cx, sy), sent_text, font=sent_font, fill=main_color, anchor="mm")
+    y = card_top + card_h + 20
 
     # ---------- 横杠：最强板块 / 最热板块 ----------
-    bar_h = 92
-    half = (CW - 8) / 2
+    bar_h = 106
+    half = (CW - 16) / 2
     blocks = [
         (focus_titles[0], focus.get("最强"), M),
-        (focus_titles[1], focus.get("最热"), M + half + 8),
+        (focus_titles[1], focus.get("最热"), M + half + 16),
     ]
-    for title, data, bx in blocks:
+    for btitle, data, bx in blocks:
         data = data or {}
         pct = data.get("涨跌幅") or 0.0
         bcolor = sc(_score_from_pct(pct, 5.0))
-        draw.rounded_rectangle([bx, y, bx + half, y + bar_h], radius=14, fill=bcolor)
-        title_font = _font(13 if bilingual else 14)
-        name_font = _font(20 if bilingual else 22, True)
-        draw.text((bx + 22, y + 28), title, font=title_font, fill="#eef2f7", anchor="lm")
-        title_w = draw.textlength(title, font=title_font)
-        draw.text((bx + 22 + title_w + 12, y + 28), data.get("板块", "-"), font=name_font, fill="#ffffff", anchor="lm")
+        d.rr([bx, y + 5, bx + half, y + bar_h + 5], radius=18, fill="#dfe5ef")
+        d.rr([bx, y, bx + half, y + bar_h], radius=18, fill=bcolor)
+        # 顶部柔和高光条
+        d.rr([bx + 16, y + 1, bx + half - 16, y + 5], radius=2, fill=bcolor)
+        d.text((bx + 24, y + 32), btitle, font=F(14), fill="#eef4fc", anchor="lm")
+        title_w = d.textlength(btitle, font=F(14))
+        d.text((bx + 24 + title_w + 14, y + 32), data.get("板块", "-"), font=F(23, True), fill="#ffffff", anchor="lm")
         turnover = data.get("换手率(%)")
         turn_text = f"{L['turnover']} {turnover:.2f}%" if isinstance(turnover, (int, float)) else f"{L['turnover']} -"
-        draw.text((bx + 22, y + 64), f"{pct_str(pct)}　{turn_text}", font=_font(15 if bilingual else 16), fill="#ffffff", anchor="lm")
-    y += bar_h + 16
+        d.text((bx + 24, y + 74), f"{pct_str(pct)}　{turn_text}", font=F(16), fill="#ffffff", anchor="lm")
+    y += bar_h + 22
 
-    # ---------- 适合仓位 ----------
+    # ---------- 适合仓位（策略高亮） ----------
     pos = model["适合仓位"]
     pos_label = model["仓位建议"]
     pcolor = sc(pos)
-    card_h = 118
-    draw.rounded_rectangle([M, y, M + CW, y + card_h], radius=16, fill=CARD)
-    pos_title = f"{L['position']}（{s.get('策略', '顺势')}）"
-    draw.text((M + 26, y + 34), pos_title, font=_font(13 if bilingual else 15), fill=MUTED, anchor="lm")
-    pos_text = f"{pos}%"
-    draw.text((M + 26, y + 78), pos_text, font=_font(42, True), fill=pcolor, anchor="lm")
-    pos_w = draw.textlength(pos_text, font=_font(42, True))
-    badge_font = _font(15, True)
-    badge_w = draw.textlength(pos_label, font=badge_font) + 28
-    badge_x0 = M + 26 + pos_w + 16
-    draw.rounded_rectangle([badge_x0, y + 64, badge_x0 + badge_w, y + 92], radius=14, fill=pcolor)
-    draw.text((badge_x0 + badge_w / 2, y + 78), pos_label, font=badge_font, fill="#ffffff", anchor="mm")
+    strat_raw = s.get("策略", "顺势")
+    is_contrarian = "逆势" in str(strat_raw)
+    if bilingual:
+        strat_text = "逆势策略 / Contrarian" if is_contrarian else "顺势策略 / Trend"
+    else:
+        strat_text = "逆势策略" if is_contrarian else "顺势策略"
+    strat_color = "#d9480f" if is_contrarian else "#1d4ed8"
+    strat_soft = "#fff1e8" if is_contrarian else "#e8f0ff"
 
-    bar_x0, bar_x1, bar_y, bar_h2 = M + 400, M + CW - 28, y + 56, 16
-    draw.text((bar_x0, y + 32), L["advice"], font=_font(13 if bilingual else 14), fill=MUTED, anchor="lm")
-    draw.rounded_rectangle([bar_x0, bar_y, bar_x1, bar_y + bar_h2], radius=8, fill="#e5e9f0")
+    card_h = 136
+    card([M, y, M + CW, y + card_h], radius=22, outline=strat_color)
+    d.rr([M, y, M + CW, y + card_h], radius=22, outline=strat_color, width=2)
+
+    title_font = F(15 if not bilingual else 14)
+    d.text((M + 30, y + 38), L["position"], font=title_font, fill=MUTED, anchor="lm")
+    # 策略徽章（重点突出）
+    badge_font = F(15, True)
+    badge_text_w = d.textlength(strat_text, font=badge_font)
+    sx0 = M + 30 + d.textlength(L["position"], font=title_font) + 14
+    sx1 = sx0 + badge_text_w + 34
+    d.rr([sx0, y + 20, sx1, y + 54], radius=17, fill=strat_color)
+    d.text(((sx0 + sx1) / 2, y + 37), strat_text, font=badge_font, fill="#ffffff", anchor="mm")
+
+    pos_text = f"{pos}%"
+    pos_font = F(50, True)
+    d.text((M + 30, y + 90), pos_text, font=pos_font, fill=pcolor, anchor="lm")
+    pos_w = d.textlength(pos_text, font=pos_font)
+    label_font = F(16, True)
+    label_w = d.textlength(pos_label, font=label_font) + 30
+    lx0 = M + 30 + pos_w + 16
+    d.rr([lx0, y + 73, lx0 + label_w, y + 105], radius=16, fill=pcolor)
+    d.text((lx0 + label_w / 2, y + 89), pos_label, font=label_font, fill="#ffffff", anchor="mm")
+
+    bar_x0, bar_x1, bar_y, bar_h2 = M + 410, M + CW - 30, y + 66, 18
+    d.text((bar_x0, y + 38), L["advice"], font=F(14), fill=MUTED, anchor="lm")
+    d.rr([bar_x0, bar_y, bar_x1, bar_y + bar_h2], radius=9, fill="#e8eef6")
     if pos > 0:
         fill_w = max(bar_h2, (bar_x1 - bar_x0) * pos / 100)
-        draw.rounded_rectangle([bar_x0, bar_y, bar_x0 + fill_w, bar_y + bar_h2], radius=8, fill=pcolor)
+        d.rr([bar_x0, bar_y, bar_x0 + fill_w, bar_y + bar_h2], radius=9, fill=pcolor)
     for frac, txt in zip((0, 0.25, 0.5, 0.75, 1), L["ticks"]):
         lx = bar_x0 + (bar_x1 - bar_x0) * frac
         if frac == 0:
@@ -1126,57 +1210,57 @@ def render_png(
             anchor = "rm"
         else:
             anchor = "mm"
-        draw.text((lx, bar_y + 38), txt, font=_font(12), fill=MUTED, anchor=anchor)
-    y += card_h + 16
+        d.text((lx, bar_y + 40), txt, font=F(12), fill=MUTED, anchor=anchor)
+    y += card_h + 22
 
-    # ---------- 未来预测 ----------
+    # ---------- 整体市场预测 ----------
     preds = model["未来预测"]
-    card_h = 178
-    draw.rounded_rectangle([M, y, M + CW, y + card_h], radius=16, fill=CARD)
-    forecast_font = _font(15 if bilingual else 16, True)
-    draw.text((M + 26, y + 34), L["forecast"], font=forecast_font, fill=TEXT, anchor="lm")
+    card_h = 190
+    card([M, y, M + CW, y + card_h], radius=22)
+    forecast_font = F(17 if not bilingual else 16, True)
+    d.text((M + 30, y + 38), L["forecast"], font=forecast_font, fill=TEXT, anchor="lm")
     sub_note = L["forecast_note"]
-    sub_x = M + 26 + draw.textlength(L["forecast"], font=forecast_font) + 14
-    draw.text((sub_x, y + 34), sub_note, font=_font(12 if bilingual else 13), fill=MUTED, anchor="lm")
+    sub_x = M + 30 + d.textlength(L["forecast"], font=forecast_font) + 16
+    d.text((sub_x, y + 38), sub_note, font=F(12), fill=MUTED, anchor="lm")
 
-    inner_x = M + 26
-    inner_w = CW - 52
-    gap = 14
+    inner_x = M + 30
+    inner_w = CW - 60
+    gap = 16
     seg_w = (inner_w - gap * 3) / 4
-    seg_y, seg_h = y + 88, 26
-    draw.line([inner_x, seg_y + seg_h / 2, inner_x + inner_w, seg_y + seg_h / 2], fill="#dfe4ec", width=4)
+    seg_y, seg_h = y + 98, 30
+    d.line([inner_x, seg_y + seg_h / 2, inner_x + inner_w, seg_y + seg_h / 2], fill="#e2e8f2", width=6)
     for i, pred in enumerate(preds):
         sx = inner_x + i * (seg_w + gap)
         pc = sc(pred["得分"])
-        draw.rounded_rectangle([sx, seg_y, sx + seg_w, seg_y + seg_h], radius=13, fill=pc)
-        draw.text((sx + seg_w / 2, seg_y + seg_h / 2), f"{pred['得分']:.0f}", font=_font(14, True), fill="#ffffff", anchor="mm")
-        draw.text((sx + seg_w / 2, seg_y - 22), pred["观点"], font=_font(19, True), fill=pc, anchor="mm")
-        draw.text((sx + seg_w / 2, seg_y + seg_h + 24), pred["周期"], font=_font(14), fill=TEXT, anchor="mm")
-    y += card_h + 16
+        d.rr([sx, seg_y + 4, sx + seg_w, seg_y + seg_h + 4], radius=16, fill="#e2e8f2")
+        d.rr([sx, seg_y, sx + seg_w, seg_y + seg_h], radius=15, fill=pc)
+        d.text((sx + seg_w / 2, seg_y + seg_h / 2), f"{pred['得分']:.0f}", font=F(15, True), fill="#ffffff", anchor="mm")
+        d.text((sx + seg_w / 2, seg_y - 24), pred["观点"], font=F(20, True), fill=pc, anchor="mm")
+        d.text((sx + seg_w / 2, seg_y + seg_h + 26), pred["周期"], font=F(14), fill=TEXT, anchor="mm")
+    y += card_h + 22
 
     # ---------- 颜色说明 ----------
-    card_h = 116
-    draw.rounded_rectangle([M, y, M + CW, y + card_h], radius=16, fill=CARD)
-    draw.text((M + 26, y + 30), L["legend"], font=_font(15, True), fill=TEXT, anchor="lm")
-    gx, gw, gy, gh = M + 26, CW - 52, y + 52, 16
-    grad = Image.new("RGB", (gw, gh), "#ffffff")
+    card_h = 126
+    card([M, y, M + CW, y + card_h], radius=22)
+    d.text((M + 30, y + 32), L["legend"], font=F(16, True), fill=TEXT, anchor="lm")
+    gx, gw, gy, gh = M + 30, CW - 60, y + 58, 18
+    grad = Image.new("RGB", (gw * S, gh * S), "#ffffff")
     gd = ImageDraw.Draw(grad)
-    for px in range(gw):
-        gd.line([(px, 0), (px, gh)], fill=sc(px / (gw - 1) * 100))
-    mask = Image.new("L", (gw, gh), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, gw - 1, gh - 1], radius=gh // 2, fill=255)
-    img.paste(grad, (gx, gy), mask)
-    draw.text((gx, gy + gh + 18), color_labels[0], font=_font(13), fill=MUTED, anchor="lm")
-    draw.text((gx + gw / 2, gy + gh + 18), L["neutral"], font=_font(13), fill=MUTED, anchor="mm")
-    draw.text((gx + gw, gy + gh + 18), color_labels[1], font=_font(13), fill=MUTED, anchor="rm")
-    y += card_h + 14
+    for px in range(gw * S):
+        gd.line([(px, 0), (px, gh * S)], fill=sc(px / max(1, gw * S - 1) * 100))
+    mask = Image.new("L", (gw * S, gh * S), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, gw * S - 1, gh * S - 1], radius=gh * S // 2, fill=255)
+    img.paste(grad, (int(gx * S), int(gy * S)), mask)
+    d.text((gx, gy + gh + 22), color_labels[0], font=F(13), fill=MUTED, anchor="lm")
+    d.text((gx + gw / 2, gy + gh + 22), L["neutral"], font=F(13), fill=MUTED, anchor="mm")
+    d.text((gx + gw, gy + gh + 22), color_labels[1], font=F(13), fill=MUTED, anchor="rm")
+    y += card_h + 18
 
     # ---------- 免责声明 ----------
-    disclaimer = L["disclaimer"]
-    draw.text((W / 2, y + 14), disclaimer, font=_font(11 if bilingual else 12), fill="#b6bdc9", anchor="mm")
-    y += 38
+    d.text((W / 2, y + 12), L["disclaimer"], font=F(11 if bilingual else 12), fill="#aab3c2", anchor="mm")
+    y += 36
 
-    img = img.crop((0, 0, W, y))
+    img = img.crop((0, 0, W * S, int(y * S)))
     img.save(out_path, format="PNG", optimize=True)
 
 
