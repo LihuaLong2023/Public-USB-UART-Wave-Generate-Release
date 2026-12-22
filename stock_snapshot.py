@@ -14,6 +14,7 @@
 
 import argparse
 import json
+import math
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -59,14 +60,18 @@ def patch_requests_ua():
 
 
 def fetch_trade_date():
-    """获取不晚于今天的最近一个交易日。"""
+    """获取当前行情对应的交易日；开盘前（09:30 前）取上一个交易日。"""
     import akshare as ak
 
-    today = pd.Timestamp.today().normalize()
+    now = datetime.now()
+    today = pd.Timestamp(now.date())
     try:
         cal = ak.tool_trade_date_hist_sina()
         dates = pd.to_datetime(cal["trade_date"])
-        valid = dates[dates <= today]
+        if now.time() < datetime.strptime("09:30", "%H:%M").time():
+            valid = dates[dates < today]
+        else:
+            valid = dates[dates <= today]
         if not valid.empty:
             return valid.max().date()
     except Exception as exc:  # 交易日历失败时退回自然日
@@ -156,6 +161,22 @@ def fetch_sectors():
         return None
 
 
+def fetch_sector_turnover(label):
+    """按板块成分股汇总计算行业换手率：成交额 / 流通市值。"""
+    import akshare as ak
+
+    try:
+        detail = ak.stock_sector_detail(sector=label)
+        amount = pd.to_numeric(detail["amount"], errors="coerce").sum()
+        nmc = pd.to_numeric(detail["nmc"], errors="coerce").sum()
+        if nmc and nmc > 0:
+            # nmc 单位为万元，amount 单位为元
+            return round(float(amount) / (float(nmc) * 1e4) * 100, 2)
+    except Exception as exc:
+        print(f"[warn] 板块 {label} 换手率获取失败：{exc}")
+    return None
+
+
 def clean_records(records):
     """把 numpy / NaN 转成可 JSON 序列化的值。"""
     result = []
@@ -174,6 +195,79 @@ def clean_records(records):
             item[key] = value
         result.append(item)
     return result
+
+
+def _clamp(value, lo=0.0, hi=100.0):
+    return max(lo, min(hi, value))
+
+
+def _score_from_pct(pct, scale=3.0):
+    """把涨跌幅映射成 0~100 的情绪分。"""
+    if pct is None:
+        return 50.0
+    return _clamp(50 + pct / scale * 50)
+
+
+def build_model(s):
+    """基于市场广度、涨跌停、平均涨跌幅、指数动量生成情绪/仓位/未来预测。"""
+    ov = s["市场概览"]
+    total = ov["上涨家数"] + ov["下跌家数"]
+    breadth = ov["上涨家数"] / total * 100 if total else 50
+    zt, dt = ov["涨停家数"] or 0, ov["跌停家数"] or 0
+    limit_ratio = zt / (zt + dt) * 100 if (zt + dt) else 50
+    avg_score = _score_from_pct(ov.get("平均涨跌幅(%)"), 3.0)
+    idx_pcts = [i["涨跌幅"] for i in s["主要指数"] if i.get("涨跌幅") is not None]
+    idx_score = _score_from_pct(sum(idx_pcts) / len(idx_pcts), 2.0) if idx_pcts else 50
+
+    score = round(0.35 * breadth + 0.25 * avg_score + 0.15 * limit_ratio + 0.25 * idx_score, 1)
+    if score >= 80:
+        view = "乐观"
+    elif score >= 60:
+        view = "偏多"
+    elif score > 40:
+        view = "中性"
+    elif score > 20:
+        view = "偏空"
+    else:
+        view = "悲观"
+
+    position = int(round(score / 10) * 10)
+    position = int(_clamp(position, 0, 100))
+    if position >= 80:
+        position_label = "重仓"
+    elif position >= 60:
+        position_label = "中高仓"
+    elif position >= 40:
+        position_label = "半仓"
+    elif position >= 20:
+        position_label = "轻仓"
+    else:
+        position_label = "空仓"
+
+    horizons = [
+        ("未来1星期", _clamp(0.6 * score + 0.4 * avg_score)),
+        ("未来一个月", _clamp(50 + (score - 50) * 0.6)),
+        ("未来一个季度", _clamp(50 + (score - 50) * 0.35)),
+        ("未来一年", _clamp(50 + (score - 50) * 0.15)),
+    ]
+    predictions = []
+    for name, value in horizons:
+        value = round(value, 1)
+        if value >= 60:
+            pred = "偏多"
+        elif value <= 40:
+            pred = "偏空"
+        else:
+            pred = "中性"
+        predictions.append({"周期": name, "得分": value, "观点": pred})
+
+    return {
+        "情绪得分": score,
+        "情绪观点": view,
+        "适合仓位": position,
+        "仓位建议": position_label,
+        "未来预测": predictions,
+    }
 
 
 def build_snapshot(trade_date):
@@ -237,6 +331,7 @@ def build_snapshot(trade_date):
 
     # 行业板块
     sector_up, sector_down = [], []
+    sector_focus = {}
     if sectors is not None and not sectors.empty:
         sec = sectors.sort_values("涨跌幅", ascending=False)
         cols = ["板块", "涨跌幅", "公司家数", "总成交额", "股票名称"]
@@ -245,6 +340,18 @@ def build_snapshot(trade_date):
         for rec in sector_up + sector_down:
             amount = rec.pop("总成交额", None)
             rec["总成交额(亿)"] = round(amount / 1e8, 2) if isinstance(amount, (int, float)) else None
+
+        print("正在获取板块换手率...")
+        strongest = sectors.sort_values("涨跌幅", ascending=False).iloc[0]
+        hottest = sectors.sort_values("总成交额", ascending=False).iloc[0]
+        for key, row in (("最强", strongest), ("最热", hottest)):
+            sector_focus[key] = {
+                "板块": row["板块"],
+                "涨跌幅": round(float(row["涨跌幅"]), 2),
+                "换手率(%)": fetch_sector_turnover(row["label"]),
+                "成交额(亿)": round(float(row["总成交额"]) / 1e8, 2),
+                "领涨股": row.get("股票名称", ""),
+            }
 
     # 个股榜单
     gain_cols = ["代码", "名称", "最新价", "涨跌幅", "成交额"]
@@ -288,8 +395,10 @@ def build_snapshot(trade_date):
         "涨停梯队": {"最高连板": max_board, "连板分布": zt_dist, "个股": zt_ladder},
         "跌停股": dt_list,
         "行业板块": {"领涨": sector_up, "领跌": sector_down},
+        "板块焦点": sector_focus,
         "个股榜单": {"涨幅榜": top_gainers, "跌幅榜": top_losers, "成交额榜": top_turnover},
     }
+    snapshot["模型"] = build_model(snapshot)
     return snapshot
 
 
@@ -440,9 +549,19 @@ def render_markdown(s):
             lines.append(table(["代码", "名称", "最新价", "涨跌幅", "成交额(亿)"], rows))
             lines.append("")
 
+    model = s.get("模型", {})
+    if model:
+        lines.append("## 六、模型验证")
+        lines.append("")
+        lines.append(f"- 市场情绪：{model['情绪得分']:.0f} / 100（{model['情绪观点']}）")
+        lines.append(f"- 适合仓位：{model['适合仓位']}%（{model['仓位建议']}）")
+        preds = "；".join(f"{p['周期']} {p['观点']}（{p['得分']:.0f}）" for p in model["未来预测"])
+        lines.append(f"- 未来预测：{preds}")
+        lines.append("")
+
     lines.append("---")
     lines.append("")
-    lines.append("> 说明：盘中运行则为实时快照，收盘后运行即为当日收盘快照。数据仅供参考，不构成投资建议。")
+    lines.append("> 一切都是模型验证，不构成任何投资建议，对里面内容不负任何法律责任。")
     return "\n".join(lines)
 
 
@@ -450,11 +569,16 @@ BG = "#f4f6fa"
 CARD = "#ffffff"
 TEXT = "#1f2937"
 MUTED = "#6b7280"
-UP = "#d92d20"
-DOWN = "#12805c"
-ACCENT = "#2f6fed"
-BORDER = "#eef1f5"
 HEADER_BG = "#13294b"
+
+# 情绪色带：深蓝（悲观）→ 蓝 → 灰（中性）→ 橙 → 红（乐观）
+COLOR_STOPS = [
+    (0.00, (30, 58, 138)),
+    (0.25, (37, 99, 235)),
+    (0.50, (100, 116, 139)),
+    (0.75, (234, 88, 12)),
+    (1.00, (220, 38, 38)),
+]
 
 _FONT_CACHE = {}
 
@@ -475,230 +599,206 @@ def _font(size, bold=False):
     return _FONT_CACHE[key]
 
 
-def _value_color(text):
-    s = str(text)
-    if s.startswith("+"):
-        return UP
-    if s.startswith("-"):
-        return DOWN
-    return TEXT
+def sentiment_color(score):
+    """0=最悲观（深蓝），50=中性（灰），100=最乐观（红）。"""
+    t = _clamp(score, 0, 100) / 100
+    for (p0, c0), (p1, c1) in zip(COLOR_STOPS, COLOR_STOPS[1:]):
+        if t <= p1:
+            local = 0 if p1 == p0 else (t - p0) / (p1 - p0)
+            return tuple(int(round(a + (b - a) * local)) for a, b in zip(c0, c1))
+    return COLOR_STOPS[-1][1]
 
 
-def _section_title(draw, x, y, text):
-    draw.rounded_rectangle([x, y + 4, x + 4, y + 26], radius=2, fill=ACCENT)
-    draw.text((x + 14, y + 15), text, font=_font(21, True), fill=TEXT, anchor="lm")
-    return y + 40
-
-
-def _draw_table(draw, x, y, widths, headers, rows, aligns=None, color_cols=()):
-    total_w = sum(widths)
-    aligns = aligns or ["l"] * len(headers)
-    hdr_h, row_h = 34, 32
-    anchors = {"l": "lm", "r": "rm", "c": "mm"}
-    draw.rounded_rectangle([x, y, x + total_w, y + hdr_h], radius=8, fill="#e9eef6")
-    cx = x
-    for i, header in enumerate(headers):
-        align = aligns[i]
-        tx = cx + 12 if align == "l" else (cx + widths[i] - 12 if align == "r" else cx + widths[i] / 2)
-        draw.text((tx, y + hdr_h / 2), header, font=_font(14, True), fill=TEXT, anchor=anchors[align])
-        cx += widths[i]
-    yy = y + hdr_h + 4
-    for ri, row in enumerate(rows):
-        if ri % 2 == 1:
-            draw.rectangle([x, yy, x + total_w, yy + row_h], fill="#f7f9fc")
-        cx = x
-        for ci, cell in enumerate(row):
-            align = aligns[ci]
-            tx = cx + 12 if align == "l" else (cx + widths[ci] - 12 if align == "r" else cx + widths[ci] / 2)
-            color = _value_color(cell) if ci in color_cols else TEXT
-            draw.text((tx, yy + row_h / 2), str(cell), font=_font(15), fill=color, anchor=anchors[align])
-            cx += widths[ci]
-        draw.line([x, yy + row_h, x + total_w, yy + row_h], fill=BORDER, width=1)
-        yy += row_h
-    return yy + 10
-
-
-def _sub_title(draw, x, y, text):
-    draw.text((x, y + 14), text, font=_font(16, True), fill=TEXT, anchor="lm")
-    return y + 32
+def _amount_text(amount):
+    if amount is None:
+        return "-"
+    if amount >= 10000:
+        return f"{amount / 10000:.2f}万亿"
+    return f"{amount:.0f}亿"
 
 
 def render_png(snapshot, out_path):
-    """把快照渲染成一张 PNG 图片。"""
+    """按情绪看板样式渲染 PNG。"""
     s = snapshot
-    ov = s["市场概览"]
+    model = s.get("模型") or build_model(s)
+    score = model["情绪得分"]
+    main_color = sentiment_color(score)
+    focus = s.get("板块焦点") or {}
+
     W, M = 1280, 36
     CW = W - 2 * M
-    img = Image.new("RGB", (W, 2800), BG)
+    img = Image.new("RGB", (W, 1700), BG)
     draw = ImageDraw.Draw(img)
     y = M
 
-    # 顶部标题栏
-    draw.rounded_rectangle([M, y, M + CW, y + 112], radius=16, fill=HEADER_BG)
-    draw.text((M + 28, y + 40), "A股市场每日快照", font=_font(34, True), fill="#ffffff", anchor="lm")
+    # ---------- 顶部标题栏 ----------
+    draw.rounded_rectangle([M, y, M + CW, y + 104], radius=16, fill=HEADER_BG)
+    draw.text((M + 28, y + 38), "A股市场每日快照", font=_font(32, True), fill="#ffffff", anchor="lm")
     draw.text(
-        (M + 28, y + 82),
-        f"数据来源：新浪财经 / 腾讯行情 / 东方财富　生成时间：{s['生成时间']}",
+        (M + 28, y + 76),
+        f"数据日期 {s['数据日期']}　生成时间 {s['生成时间']}",
         font=_font(15),
         fill="#b9c6da",
         anchor="lm",
     )
-    draw.text((M + CW - 28, y + 52), s["数据日期"], font=_font(26, True), fill="#ffffff", anchor="rm")
-    y += 112 + 20
+    chip_text = f"情绪 {score:.0f} · {model['情绪观点']}"
+    chip_font = _font(16, True)
+    chip_w = draw.textlength(chip_text, font=chip_font) + 40
+    chip_x1 = M + CW - 28
+    chip_x0 = chip_x1 - chip_w
+    draw.rounded_rectangle([chip_x0, y + 30, chip_x1, y + 74], radius=22, fill=main_color)
+    draw.text(((chip_x0 + chip_x1) / 2, y + 52), chip_text, font=chip_font, fill="#ffffff", anchor="mm")
+    y += 104 + 18
 
-    # 市场概览 KPI 卡片
-    y = _section_title(draw, M, y, "市场概览")
-    avg_pct = ov["平均涨跌幅(%)"]
-    cards = [
-        ("上涨家数", f"{ov['上涨家数']:,}", UP),
-        ("下跌家数", f"{ov['下跌家数']:,}", DOWN),
-        ("涨停家数", f"{ov['涨停家数']:,}", UP),
-        ("跌停家数", f"{ov['跌停家数']:,}", DOWN),
-        ("涨超5%", f"{ov['涨超5%家数']:,}", UP),
-        ("跌超5%", f"{ov['跌超5%家数']:,}", DOWN),
-        ("总成交额(亿)", f"{ov['总成交额(亿)']:,.2f}", TEXT),
-        ("平均涨跌幅", pct_str(avg_pct), UP if (avg_pct or 0) >= 0 else DOWN),
-    ]
-    gap = 14
-    card_w = (CW - gap * 3) / 4
-    card_h = 90
-    for i, (label, value, color) in enumerate(cards):
-        row, col = divmod(i, 4)
-        cx = M + col * (card_w + gap)
-        cy = y + row * (card_h + gap)
-        draw.rounded_rectangle([cx, cy, cx + card_w, cy + card_h], radius=12, fill=CARD)
-        draw.text((cx + 16, cy + 24), label, font=_font(14), fill=MUTED, anchor="lm")
-        draw.text((cx + 16, cy + 60), value, font=_font(26, True), fill=color, anchor="lm")
-    y += 2 * card_h + gap + 14
-    extra = f"平盘 {ov['平盘家数']:,} 家　·　涨跌比 {fmt_num(ov['涨跌比'])}　·　炸板 {fmt_num(ov['炸板家数'])} 家"
-    if ov["封板率(%)"] is not None:
-        extra += f"　·　封板率 {ov['封板率(%)']:.2f}%"
-    draw.text((M + 4, y + 8), extra, font=_font(15), fill=MUTED, anchor="lm")
-    y += 34
+    # ---------- 上半圆情绪仪表 ----------
+    R_out, ring_w = 280, 26
+    inner_r = R_out - ring_w - 16
+    card_top = y
+    card_h = R_out + 46 + 70
+    draw.rounded_rectangle([M, card_top, M + CW, card_top + card_h], radius=16, fill=CARD)
+    cx = W / 2
+    cy = card_top + 46 + R_out
 
-    # 主要指数
-    y = _section_title(draw, M, y, "主要指数")
-    idx_rows = [
-        [i["名称"], fmt_num(i["最新价"]), pct_str(i["涨跌幅"]), f"{i['涨跌额']:+.2f}", fmt_num(i["成交额(亿)"])]
-        for i in s["主要指数"]
-    ]
-    y = _draw_table(
-        draw,
-        M,
-        y,
-        [300, 240, 220, 220, CW - 980],
-        ["指数", "收盘", "涨跌幅", "涨跌额", "成交额(亿)"],
-        idx_rows,
-        aligns=["l", "r", "r", "r", "r"],
-        color_cols=(2, 3),
-    )
-    y += 12
+    # 外圈：整体市场情绪颜色
+    bbox = [cx - R_out, cy - R_out, cx + R_out, cy + R_out]
+    draw.arc(bbox, 180, 360, fill=main_color, width=ring_w)
+    cap = ring_w / 2
+    for ang in (180, 360):
+        px = cx + (R_out - cap) * math.cos(math.radians(ang))
+        py = cy + (R_out - cap) * math.sin(math.radians(ang))
+        draw.ellipse([px - cap, py - cap, px + cap, py + cap], fill=main_color)
 
-    # 行业板块（左右两栏）
-    y = _section_title(draw, M, y, "行业板块")
-    col_w = (CW - 24) // 2
-    sec_cols = [int(col_w * 0.44), int(col_w * 0.24), col_w - int(col_w * 0.44) - int(col_w * 0.24)]
-    y_left = _sub_title(draw, M, y, "领涨板块")
-    y_right = _sub_title(draw, M + col_w + 24, y, "领跌板块")
-    ends = []
-    for key, x0, yy in (("领涨", M, y_left), ("领跌", M + col_w + 24, y_right)):
-        data = s["行业板块"][key][:5]
-        rows = [
-            [x.get("板块", "-"), pct_str(x.get("涨跌幅")), x.get("股票名称", "-")]
-            for x in data
-        ]
-        if rows:
-            ends.append(
-                _draw_table(draw, x0, yy, sec_cols, ["板块", "涨跌幅", "领涨股"], rows, aligns=["l", "r", "l"], color_cols=(1,))
-            )
-        else:
-            draw.text((x0 + 4, yy + 16), "暂无数据", font=_font(15), fill=MUTED, anchor="lm")
-            ends.append(yy + 32)
-    y = max(ends) + 8
-
-    # 涨停梯队
-    y = _section_title(draw, M, y, "涨停梯队")
-    ladder = s["涨停梯队"]
-    if ladder["连板分布"]:
-        dist_text = "　".join(f"{k} {v} 家" for k, v in ladder["连板分布"].items())
-        summary = f"涨停 {ov['涨停家数']} 家　最高 {ladder['最高连板']} 连板　|　{dist_text}"
-    else:
-        summary = f"涨停 {ov['涨停家数']} 家"
-    draw.text((M + 4, y + 8), summary, font=_font(15), fill=TEXT, anchor="lm")
-    y += 32
-    if ladder["个股"]:
-        rows = []
-        for st in ladder["个股"][:8]:
-            seal = st.get("封板资金")
-            seal_yi = f"{seal / 1e8:.2f}" if isinstance(seal, (int, float)) else "-"
-            rows.append(
-                [
-                    st.get("代码", "-"),
-                    st.get("名称", "-"),
-                    f"{int(st.get('连板数') or 1)}板",
-                    st.get("所属行业", "-"),
-                    fmt_num(st.get("最新价")),
-                    pct_str(st.get("涨跌幅")),
-                    seal_yi,
-                ]
-            )
-        y = _draw_table(
-            draw,
-            M,
-            y,
-            [130, 160, 90, 180, 140, 150, CW - 850],
-            ["代码", "名称", "连板", "行业", "最新价", "涨跌幅", "封板资金(亿)"],
-            rows,
-            aligns=["l", "l", "c", "l", "r", "r", "r"],
-            color_cols=(5,),
-        )
-    y += 12
-
-    # 个股榜单
-    y = _section_title(draw, M, y, "个股榜单")
-    list_cols = [int(col_w * 0.30), int(col_w * 0.34), int(col_w * 0.16), col_w - int(col_w * 0.30) - int(col_w * 0.34) - int(col_w * 0.16)]
-    y_left = _sub_title(draw, M, y, "涨幅榜")
-    y_right = _sub_title(draw, M + col_w + 24, y, "跌幅榜")
-    ends = []
-    for key, x0, yy in (("涨幅榜", M, y_left), ("跌幅榜", M + col_w + 24, y_right)):
-        data = s["个股榜单"][key][:5]
-        rows = [
-            [x.get("代码", "-"), x.get("名称", "-"), fmt_num(x.get("最新价")), pct_str(x.get("涨跌幅"))]
-            for x in data
-        ]
-        if rows:
-            ends.append(
-                _draw_table(draw, x0, yy, list_cols, ["代码", "名称", "最新价", "涨跌幅"], rows, aligns=["l", "l", "r", "r"], color_cols=(3,))
-            )
-    y = max(ends) + 8 if ends else y_left
-    y_left = _sub_title(draw, M, y, "成交额榜")
-    data = s["个股榜单"]["成交额榜"][:5]
-    rows = [
-        [x.get("代码", "-"), x.get("名称", "-"), fmt_num(x.get("最新价")), pct_str(x.get("涨跌幅")), fmt_num(x.get("成交额(亿)"))]
-        for x in data
-    ]
-    if rows:
-        y = _draw_table(
-            draw,
-            M,
-            y_left,
-            [220, 280, 220, 220, CW - 940],
-            ["代码", "名称", "最新价", "涨跌幅", "成交额(亿)"],
-            rows,
-            aligns=["l", "l", "r", "r", "r"],
-            color_cols=(3,),
+    # 内圈：三个扇形
+    zones = [("上证指数", "sh000001"), ("创业板指", "sz399006"), ("科创50", "sh000688")]
+    idx_map = {i["代码"]: i for i in s["主要指数"]}
+    for i, (name, code) in enumerate(zones):
+        start = 180 + i * 60
+        end = start + 60
+        data = idx_map.get(code, {})
+        pct = data.get("涨跌幅") or 0.0
+        zcolor = sentiment_color(_score_from_pct(pct, 3.0))
+        draw.pieslice([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], start + 1.2, end - 1.2, fill=zcolor)
+        mid = math.radians((start + end) / 2)
+        lr = inner_r * 0.60
+        tx = cx + lr * math.cos(mid)
+        ty = cy + lr * math.sin(mid)
+        draw.text((tx, ty - 22), name, font=_font(17, True), fill="#ffffff", anchor="mm")
+        draw.text((tx, ty + 6), pct_str(pct), font=_font(25, True), fill="#ffffff", anchor="mm")
+        draw.text(
+            (tx, ty + 34),
+            f"成交额 {_amount_text(data.get('成交额(亿)'))}",
+            font=_font(13),
+            fill="#f1f5f9",
+            anchor="mm",
         )
 
-    # 底部说明
-    y += 8
     draw.text(
-        (M + 4, y + 12),
-        "说明：盘中运行则为实时快照，收盘后运行即为当日收盘快照。数据仅供参考，不构成投资建议。",
-        font=_font(14),
-        fill=MUTED,
-        anchor="lm",
+        (cx, cy + 28),
+        f"市场情绪 {score:.0f} / 100 · {model['情绪观点']}",
+        font=_font(20, True),
+        fill=main_color,
+        anchor="mm",
     )
-    y += 44
+    y = card_top + card_h + 16
+
+    # ---------- 横杠：最强板块 / 最热板块 ----------
+    bar_h = 92
+    half = (CW - 8) / 2
+    blocks = [
+        ("最强板块", focus.get("最强"), M),
+        ("最热板块", focus.get("最热"), M + half + 8),
+    ]
+    for title, data, bx in blocks:
+        data = data or {}
+        pct = data.get("涨跌幅") or 0.0
+        bcolor = sentiment_color(_score_from_pct(pct, 5.0))
+        draw.rounded_rectangle([bx, y, bx + half, y + bar_h], radius=14, fill=bcolor)
+        title_font = _font(14)
+        name_font = _font(22, True)
+        draw.text((bx + 22, y + 28), title, font=title_font, fill="#eef2f7", anchor="lm")
+        title_w = draw.textlength(title, font=title_font)
+        draw.text((bx + 22 + title_w + 12, y + 28), data.get("板块", "-"), font=name_font, fill="#ffffff", anchor="lm")
+        turnover = data.get("换手率(%)")
+        turn_text = f"换手率 {turnover:.2f}%" if isinstance(turnover, (int, float)) else "换手率 -"
+        draw.text((bx + 22, y + 64), f"{pct_str(pct)}　{turn_text}", font=_font(16), fill="#ffffff", anchor="lm")
+    y += bar_h + 16
+
+    # ---------- 适合仓位 ----------
+    pos = model["适合仓位"]
+    pos_label = model["仓位建议"]
+    pcolor = sentiment_color(pos)
+    card_h = 118
+    draw.rounded_rectangle([M, y, M + CW, y + card_h], radius=16, fill=CARD)
+    draw.text((M + 26, y + 34), "适合仓位", font=_font(15), fill=MUTED, anchor="lm")
+    pos_text = f"{pos}%"
+    draw.text((M + 26, y + 78), pos_text, font=_font(42, True), fill=pcolor, anchor="lm")
+    pos_w = draw.textlength(pos_text, font=_font(42, True))
+    badge_font = _font(15, True)
+    badge_w = draw.textlength(pos_label, font=badge_font) + 28
+    badge_x0 = M + 26 + pos_w + 16
+    draw.rounded_rectangle([badge_x0, y + 64, badge_x0 + badge_w, y + 92], radius=14, fill=pcolor)
+    draw.text((badge_x0 + badge_w / 2, y + 78), pos_label, font=badge_font, fill="#ffffff", anchor="mm")
+
+    bar_x0, bar_x1, bar_y, bar_h2 = M + 400, M + CW - 28, y + 56, 16
+    draw.text((bar_x0, y + 32), "仓位建议", font=_font(14), fill=MUTED, anchor="lm")
+    draw.rounded_rectangle([bar_x0, bar_y, bar_x1, bar_y + bar_h2], radius=8, fill="#e5e9f0")
+    if pos > 0:
+        fill_w = max(bar_h2, (bar_x1 - bar_x0) * pos / 100)
+        draw.rounded_rectangle([bar_x0, bar_y, bar_x0 + fill_w, bar_y + bar_h2], radius=8, fill=pcolor)
+    for frac, txt in ((0, "0% 空仓"), (0.25, "25% 轻仓"), (0.5, "50% 半仓"), (0.75, "75% 中高仓"), (1, "100% 重仓")):
+        lx = bar_x0 + (bar_x1 - bar_x0) * frac
+        if frac == 0:
+            anchor = "lm"
+        elif frac == 1:
+            anchor = "rm"
+        else:
+            anchor = "mm"
+        draw.text((lx, bar_y + 38), txt, font=_font(12), fill=MUTED, anchor=anchor)
+    y += card_h + 16
+
+    # ---------- 未来预测 ----------
+    preds = model["未来预测"]
+    card_h = 178
+    draw.rounded_rectangle([M, y, M + CW, y + card_h], radius=16, fill=CARD)
+    draw.text((M + 26, y + 34), "未来预测", font=_font(16, True), fill=TEXT, anchor="lm")
+    draw.text((M + 26 + 90, y + 34), "模型综合市场广度、涨跌停、指数动量与均值回归", font=_font(13), fill=MUTED, anchor="lm")
+
+    inner_x = M + 26
+    inner_w = CW - 52
+    gap = 14
+    seg_w = (inner_w - gap * 3) / 4
+    seg_y, seg_h = y + 88, 26
+    draw.line([inner_x, seg_y + seg_h / 2, inner_x + inner_w, seg_y + seg_h / 2], fill="#dfe4ec", width=4)
+    for i, pred in enumerate(preds):
+        sx = inner_x + i * (seg_w + gap)
+        pc = sentiment_color(pred["得分"])
+        draw.rounded_rectangle([sx, seg_y, sx + seg_w, seg_y + seg_h], radius=13, fill=pc)
+        draw.text((sx + seg_w / 2, seg_y + seg_h / 2), f"{pred['得分']:.0f}", font=_font(14, True), fill="#ffffff", anchor="mm")
+        draw.text((sx + seg_w / 2, seg_y - 22), pred["观点"], font=_font(19, True), fill=pc, anchor="mm")
+        draw.text((sx + seg_w / 2, seg_y + seg_h + 24), pred["周期"], font=_font(14), fill=TEXT, anchor="mm")
+    y += card_h + 16
+
+    # ---------- 颜色说明 ----------
+    card_h = 116
+    draw.rounded_rectangle([M, y, M + CW, y + card_h], radius=16, fill=CARD)
+    draw.text((M + 26, y + 30), "颜色说明", font=_font(15, True), fill=TEXT, anchor="lm")
+    gx, gw, gy, gh = M + 26, CW - 52, y + 52, 16
+    grad = Image.new("RGB", (gw, gh), "#ffffff")
+    gd = ImageDraw.Draw(grad)
+    for px in range(gw):
+        gd.line([(px, 0), (px, gh)], fill=sentiment_color(px / (gw - 1) * 100))
+    mask = Image.new("L", (gw, gh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, gw - 1, gh - 1], radius=gh // 2, fill=255)
+    img.paste(grad, (gx, gy), mask)
+    draw.text((gx, gy + gh + 18), "悲观（深蓝）", font=_font(13), fill=MUTED, anchor="lm")
+    draw.text((gx + gw / 2, gy + gh + 18), "中性", font=_font(13), fill=MUTED, anchor="mm")
+    draw.text((gx + gw, gy + gh + 18), "乐观（红色）", font=_font(13), fill=MUTED, anchor="rm")
+    y += card_h + 14
+
+    # ---------- 免责声明 ----------
+    disclaimer = "一切都是模型验证，不构成任何投资建议，对里面内容不负任何法律责任"
+    draw.text((W / 2, y + 14), disclaimer, font=_font(12), fill="#b6bdc9", anchor="mm")
+    y += 38
 
     img = img.crop((0, 0, W, y))
     img.save(out_path, format="PNG", optimize=True)
