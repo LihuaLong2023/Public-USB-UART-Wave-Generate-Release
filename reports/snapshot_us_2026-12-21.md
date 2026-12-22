@@ -1,6 +1,6 @@
 # 美股每日快照 / US Daily Snapshot（2026-12-21）
 
-> 策略 / Strategy：逆势 / Contrarian　数据来源 / Source：腾讯行情（美股指数与行业 ETF 代理 / Tencent quotes: US indices & sector ETFs）
+> 数据来源 / Source：腾讯行情（美股指数与行业 ETF 代理 / Tencent quotes: US indices & sector ETFs）
 
 ## 一、主要指数 / Major Indices
 
@@ -29,7 +29,7 @@
 ## 三、模型验证 / Model Validation
 
 - 市场情绪 / Sentiment：69 / 100（偏多 / Bullish）
-- 适合仓位 / Position：40%（半仓 / Half）
+- 适合仓位 / Position（逆势 / Contrarian）：40%（半仓 / Half）
 - 整体市场预测 / Overall Market Forecast：未来一周 / 1 Week 偏空 / Bearish（34）；未来一个月 / 1 Month 偏多 / Bullish（61）；未来一个季度 / 1 Quarter 中性 / Neutral（57）；未来一年 / 1 Year 中性 / Neutral（53）
 
 ---

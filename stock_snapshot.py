@@ -674,8 +674,7 @@ def build_us_snapshot():
 def render_us_markdown(s):
     lines = [f"# 美股每日快照 / US Daily Snapshot（{s['数据日期']}）", ""]
     lines.append(
-        f"> 策略 / Strategy：{s.get('策略', '顺势 / Trend')}　"
-        "数据来源 / Source：腾讯行情（美股指数与行业 ETF 代理 / Tencent quotes: US indices & sector ETFs）"
+        "> 数据来源 / Source：腾讯行情（美股指数与行业 ETF 代理 / Tencent quotes: US indices & sector ETFs）"
     )
     lines.append("")
     lines.append("## 一、主要指数 / Major Indices")
@@ -698,7 +697,7 @@ def render_us_markdown(s):
     lines.append("## 三、模型验证 / Model Validation")
     lines.append("")
     lines.append(f"- 市场情绪 / Sentiment：{model['情绪得分']:.0f} / 100（{model['情绪观点']}）")
-    lines.append(f"- 适合仓位 / Position：{model['适合仓位']}%（{model['仓位建议']}）")
+    lines.append(f"- 适合仓位 / Position（{s.get('策略', '顺势 / Trend')}）：{model['适合仓位']}%（{model['仓位建议']}）")
     preds = "；".join(f"{p['周期']} {p['观点']}（{p['得分']:.0f}）" for p in model["未来预测"])
     lines.append(f"- 整体市场预测 / Overall Market Forecast：{preds}")
     lines.append("")
@@ -739,7 +738,7 @@ def render_markdown(s):
     lines = []
     lines.append(f"# A股每日快照（{s['数据日期']}）")
     lines.append("")
-    lines.append(f"> 策略：{s.get('策略', '顺势')}　数据来源：新浪财经 / 腾讯行情 / 东方财富")
+    lines.append("> 数据来源：新浪财经 / 腾讯行情 / 东方财富")
     lines.append("")
 
     lines.append("## 一、市场概览")
@@ -863,7 +862,7 @@ def render_markdown(s):
         lines.append("## 六、模型验证")
         lines.append("")
         lines.append(f"- 市场情绪：{model['情绪得分']:.0f} / 100（{model['情绪观点']}）")
-        lines.append(f"- 适合仓位：{model['适合仓位']}%（{model['仓位建议']}）")
+        lines.append(f"- 适合仓位（{s.get('策略', '顺势')}）：{model['适合仓位']}%（{model['仓位建议']}）")
         preds = "；".join(f"{p['周期']} {p['观点']}（{p['得分']:.0f}）" for p in model["未来预测"])
         lines.append(f"- 整体市场预测：{preds}")
         lines.append("")
@@ -1005,7 +1004,7 @@ def render_png(
     draw.text((M + 28, y + 38), title, font=_font(32, True), fill="#ffffff", anchor="lm")
     draw.text(
         (M + 28, y + 76),
-        f"{L['date']} {s['数据日期']}　{L['strategy']} {s.get('策略', '顺势')}",
+        f"{L['date']} {s['数据日期']}",
         font=_font(15),
         fill="#b9c6da",
         anchor="lm",
@@ -1102,7 +1101,8 @@ def render_png(
     pcolor = sc(pos)
     card_h = 118
     draw.rounded_rectangle([M, y, M + CW, y + card_h], radius=16, fill=CARD)
-    draw.text((M + 26, y + 34), L["position"], font=_font(13 if bilingual else 15), fill=MUTED, anchor="lm")
+    pos_title = f"{L['position']}（{s.get('策略', '顺势')}）"
+    draw.text((M + 26, y + 34), pos_title, font=_font(13 if bilingual else 15), fill=MUTED, anchor="lm")
     pos_text = f"{pos}%"
     draw.text((M + 26, y + 78), pos_text, font=_font(42, True), fill=pcolor, anchor="lm")
     pos_w = draw.textlength(pos_text, font=_font(42, True))
