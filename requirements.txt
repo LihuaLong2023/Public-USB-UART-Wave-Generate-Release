@@ -2,3 +2,4 @@ akshare>=1.17
 pandas>=2.0
 requests>=2.30
 pillow>=10.0
+openpyxl>=3.0
