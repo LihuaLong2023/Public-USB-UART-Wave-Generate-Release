@@ -1,7 +1,0 @@
-__pycache__/
-*.pyc
-build/
-dist/
-*.spec
-usb_uart_config.json
-debug.log
