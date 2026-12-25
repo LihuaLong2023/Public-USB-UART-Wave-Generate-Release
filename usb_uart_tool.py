@@ -44,10 +44,10 @@ except ImportError:  # 未安装 pyserial 时仍可启动并提示
     list_ports = None
 
 
-APP_TITLE = "USB-UART 波形工具 Waveform Tool  v1.0  ·  岭南隐士 Lingnan Hermit"
+APP_TITLE = "USB-UART 波形工具 Waveform Tool  v1.1  ·  岭南隐士 Lingnan Hermit"
 AUTHOR = "岭南隐士 Lingnan Hermit  ·  lihua.long@out.com"
 
-HELP_TEXT = """USB-UART 波形工具 Waveform Tool  v1.0    使用说明 / Help
+HELP_TEXT = """USB-UART 波形工具 Waveform Tool  v1.1    使用说明 / Help
 
 作者 Author：岭南隐士 Lingnan Hermit    lihua.long@out.com
 
